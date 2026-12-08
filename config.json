@@ -1,0 +1,20 @@
+{
+  "SourceFolders": [
+    "C:\\Data\\Incoming",
+    "C:\\Data\\Exports"
+  ],
+  "ArchiveFolder": "C:\\Data\\Archive",
+  "LogsFolder": "C:\\Data\\Logs\\FileArchiver",
+  "IncludeSubfolders": true,
+  "NameFilterMode": "Wildcard",
+  "NamePattern": "*_report*.csv",
+  "DateCriteria": "LastWriteTime",
+  "DaysBeforeArchive": 30,
+  "ArchiveMode": "IndividualZip",
+  "DaysBeforeDelete": 90,
+  "LogRetentionDays": 180,
+  "MaxFilesToDeletePerRun": 1000,
+  "PreserveFolderStructure": true,
+  "CleanEmptyArchiveSubfolders": true,
+  "CleanEmptySourceSubfolders": false
+}

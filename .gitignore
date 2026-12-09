@@ -12,11 +12,15 @@ Archive/
 
 # ==============================================================================
 # Local / Environment-Specific Configuration Overrides
-# (Keep config.json tracked as the sample template)
+# (Keep powershell/config.json and bat/config.ini tracked as sample templates)
 # ==============================================================================
 config.local.json
 config.*.json
 *.local.json
+config.local.ini
+config.*.ini
+*.local.ini
+._fa_batch_*
 
 # ==============================================================================
 # Windows OS Files
@@ -47,3 +51,5 @@ $RECYCLE.BIN/
 *.orig
 TestResults/
 *.trx
+test_files/
+test-files/

@@ -447,7 +447,7 @@ if "%STAGE1_LIMIT_REACHED%"=="1" exit /b 0
 
 rem Skip lock and internal temporary staging files
 if /i "%CAND_NAME%"=="FileArchiver.lock" exit /b 0
-if /i "%CAND_NAME:~-4%"==".tmp" exit /b 0
+if /i "%CAND_NAME:~-7%"==".fa.tmp" exit /b 0
 
 rem Apply Regex filename filter when NAME_FILTER_MODE=Regex
 if /i "%CFG_NAME_FILTER_MODE%"=="Regex" (
@@ -822,7 +822,7 @@ if "%EA_SIZE%"=="" set "EA_SIZE=0"
 
 if "%STAGE2_LIMIT_REACHED%"=="1" exit /b 0
 if /i "%EA_NAME%"=="FileArchiver.lock" exit /b 0
-if /i "%EA_NAME:~-4%"==".tmp" exit /b 0
+if /i "%EA_NAME:~-7%"==".fa.tmp" exit /b 0
 
 rem Enforce shared MAX_FILES_TO_DELETE_PER_RUN across Stage 1 + Stage 2
 if %CFG_MAX_FILES_TO_DELETE_PER_RUN% GTR 0 (

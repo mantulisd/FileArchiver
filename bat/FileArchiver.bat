@@ -74,6 +74,7 @@ rem Native Windows 11 tool paths
 set "TAR_EXE=%SystemRoot%\System32\tar.exe"
 set "ROBO_EXE=%SystemRoot%\System32\robocopy.exe"
 set "FINDSTR_EXE=%SystemRoot%\System32\findstr.exe"
+set "SORT_EXE=%SystemRoot%\System32\sort.exe"
 
 rem Parse command-line arguments: /WHATIF, /VERBOSE, /CONFIG <path>
 :ParseArgs
@@ -145,6 +146,10 @@ call :NormalizePath CFG_LOGS_FOLDER "%CFG_LOGS_FOLDER%"
 rem Verify required System32 tools
 if not exist "%ROBO_EXE%" (
     echo [FATAL] Required Windows utility not found: "%ROBO_EXE%". 1>&2
+    exit /b 3
+)
+if not exist "%SORT_EXE%" (
+    echo [FATAL] Required Windows utility not found: "%SORT_EXE%". 1>&2
     exit /b 3
 )
 if /i "%CFG_ENABLE_ZIP%"=="true" (
@@ -240,7 +245,7 @@ rem Write log header
     echo ArchiveFolder        : %CFG_ARCHIVE_FOLDER%
     echo SourceFolders        : %CFG_SOURCE_FOLDERS%
     echo --------------------------------------------------------------------------------
-    echo Timestamp ^| Action ^| OriginalPath ^| DestinationPath ^| OriginalSizeBytes ^| ArchiveSizeBytes ^| Details
+    echo Timestamp ^| DateModified ^| Action ^| OriginalPath ^| DestinationPath ^| OriginalSizeBytes ^| ArchiveSizeBytes ^| Details
 ) > "%LOG_FILE%"
 
 if "%VERBOSE%"=="1" echo [INFO] Logging initialized at "%LOG_FILE%".
@@ -275,14 +280,24 @@ if /i "%CFG_ENABLE_ZIP%"=="true" if /i "%CFG_ARCHIVE_MODE%"=="BatchZip" set "IS_
 
 set "BATCH_STAGE_DIR=%CFG_ARCHIVE_FOLDER%\._fa_batch_stage_%RUN_STAMP%"
 set "BATCH_MANIFEST=%CFG_LOGS_FOLDER%\._fa_batch_manifest_%RUN_STAMP%.txt"
+set "S1_CAND_FILE=%CFG_LOGS_FOLDER%\._fa_s1_cand_%RUN_STAMP%.txt"
+set "S1_SORTED_FILE=%CFG_LOGS_FOLDER%\._fa_s1_sorted_%RUN_STAMP%.txt"
+set "S2_SORTED_FILE=%CFG_LOGS_FOLDER%\._fa_s2_sorted_%RUN_STAMP%.txt"
 set "BATCH_STAGED_COUNT=0"
 set "BATCH_FINAL_ZIP="
 if exist "%BATCH_MANIFEST%" del /f /q "%BATCH_MANIFEST%" >nul 2>&1
+if exist "%S1_CAND_FILE%" del /f /q "%S1_CAND_FILE%" >nul 2>&1
+if exist "%S1_SORTED_FILE%" del /f /q "%S1_SORTED_FILE%" >nul 2>&1
+if exist "%S2_SORTED_FILE%" del /f /q "%S2_SORTED_FILE%" >nul 2>&1
 
 set "STAGE1_LIMIT_REACHED=0"
 set "SRC_INDEX=0"
 
 call :ProcessAllSourceFolders "%CFG_SOURCE_FOLDERS%"
+
+rem Clean up Stage 1 temporary sort/candidate files
+if exist "%S1_CAND_FILE%" del /f /q "%S1_CAND_FILE%" >nul 2>&1
+if exist "%S1_SORTED_FILE%" del /f /q "%S1_SORTED_FILE%" >nul 2>&1
 
 rem Finalize BatchZip if files were staged
 if "%IS_BATCH_ZIP%"=="1" if %BATCH_STAGED_COUNT% GTR 0 if "%WHATIF%"=="0" (
@@ -342,8 +357,7 @@ if %STAT_ERRORS% GTR 0 (
     echo Total Files Archived/Zipped : %STAT_FILES_ARCHIVED%
     echo Total Source Files Removed  : %STAT_SOURCE_REMOVED%
     echo Total Archives Created      : %STAT_ARCHIVES_CREATED%
-    echo Total Archives Purged       : %STAT_ARCHIVES_PURGED%
-    echo Total Files Deleted ^(S1+S2^) : %TOTAL_DELETED_S12%
+    echo Total Archives Purged       : %STAT_ARCHIVES_PURGED%    
     echo Max Files Delete Limit      : %MAX_DEL_DISPLAY%
     echo Deletion Limit Reached      : %STAT_LIMIT_REACHED%
     echo Total Empty Dirs Removed    : %STAT_EMPTY_DIRS_REMOVED%
@@ -384,56 +398,150 @@ goto :CountSourceLoop
 
 :ProcessAllSourceFolders
 set "PAS_LIST=%~1"
-:ProcessSourceLoop
-if "%STAGE1_LIMIT_REACHED%"=="1" exit /b 0
-if "%PAS_LIST%"=="" exit /b 0
+set "SRC_INDEX=0"
+
+rem First pass: register each configured source folder and validate existence
+:RegisterSourceLoop
+if "%PAS_LIST%"=="" goto :AfterRegisterSources
 for /f "tokens=1* delims=;" %%A in ("%PAS_LIST%") do (
     set "PAS_ITEM=%%~A"
     set "PAS_LIST=%%B"
 )
 call :TrimString PAS_ITEM "%PAS_ITEM%"
-if "%PAS_ITEM%"=="" goto :ProcessSourceLoop
+if "%PAS_ITEM%"=="" goto :RegisterSourceLoop
 call :NormalizePath PAS_ITEM "%PAS_ITEM%"
 set /a "SRC_INDEX+=1"
-call :ScanSingleSourceFolder "%PAS_ITEM%" "%SRC_INDEX%"
-goto :ProcessSourceLoop
+call :RegisterSingleSource "%PAS_ITEM%" "%SRC_INDEX%"
+goto :RegisterSourceLoop
 
-:ScanSingleSourceFolder
-set "CUR_SRC_ROOT=%~1"
-set "CUR_SRC_IDX=%~2"
-
-if not exist "%CUR_SRC_ROOT%\" (
-    set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%CUR_SRC_ROOT%" "-" "0" "0" "Configured SOURCE_FOLDER does not exist; skipping."
+:AfterRegisterSources
+if %SRC_INDEX% EQU 0 exit /b 0
+if %SRC_INDEX% EQU 1 (
+    call :ProcessSingleSourceSorted
     exit /b 0
 )
+call :ProcessMultiSourceSorted
+exit /b 0
 
-rem Compute root label for multi-root disambiguation
-set "CUR_SRC_LABEL="
-for %%I in ("%CUR_SRC_ROOT%") do set "CUR_SRC_LABEL=%%~nxI"
-if "%CUR_SRC_LABEL%"=="" set "CUR_SRC_LABEL=Source_%CUR_SRC_IDX%"
-set "CUR_SRC_LABEL=%CUR_SRC_LABEL::=_%"
-if "%USE_SOURCE_PREFIX%"=="1" set "CUR_SRC_LABEL=%CUR_SRC_LABEL%_%CUR_SRC_IDX%"
+:RegisterSingleSource
+set "RSS_ROOT=%~1"
+set "RSS_IDX=%~2"
+set "SRC_EXISTS_%RSS_IDX%=0"
+set "SRC_ROOT_%RSS_IDX%=%RSS_ROOT%"
 
-rem Build robocopy options for fast, low-memory enumeration
+set "RSS_LABEL="
+for %%I in ("%RSS_ROOT%") do set "RSS_LABEL=%%~nxI"
+if "%RSS_LABEL%"=="" set "RSS_LABEL=Source_%RSS_IDX%"
+set "RSS_LABEL=%RSS_LABEL::=_%"
+if "%USE_SOURCE_PREFIX%"=="1" set "RSS_LABEL=%RSS_LABEL%_%RSS_IDX%"
+set "SRC_LABEL_%RSS_IDX%=%RSS_LABEL%"
+
+if not exist "%RSS_ROOT%\" (
+    set /a "STAT_ERRORS+=1"
+    call :LogEntry "ERROR" "%RSS_ROOT%" "-" "0" "0" "Configured SOURCE_FOLDER does not exist; skipping."
+    exit /b 0
+)
+set "SRC_EXISTS_%RSS_IDX%=1"
+exit /b 0
+
+:ProcessSingleSourceSorted
+if not "%SRC_EXISTS_1%"=="1" exit /b 0
+call :SelectSourceMeta 1
+
 set "ROBO_SUB="
 if /i "%CFG_INCLUDE_SUBFOLDERS%"=="true" set "ROBO_SUB=/S"
 set "ROBO_AGE="
 if %CFG_DAYS_BEFORE_ARCHIVE% GTR 0 set "ROBO_AGE=/MINAGE:%CFG_DAYS_BEFORE_ARCHIVE%"
-
 set "ROBO_PATTERN=*"
 if /i "%CFG_NAME_FILTER_MODE%"=="Wildcard" set "ROBO_PATTERN=%CFG_NAME_PATTERN%"
-
 set "ROBO_DUMMY_DST=%CUR_SRC_ROOT%\.__fa_nonexistent_dst__"
 
-rem Stream matching candidate files directly from robocopy /L (excludes junctions /XJ
-rem and protected ArchiveFolder / LogsFolder /XD). Keep DelayedExpansion OFF here so
-rem filenames containing '!' are preserved intact.
-for /f "usebackq tokens=* delims=	 " %%F in (`%ROBO_EXE% "%CUR_SRC_ROOT%" "%ROBO_DUMMY_DST%" "%ROBO_PATTERN%" /L %ROBO_SUB% %ROBO_AGE% /XJ /XD "%CFG_ARCHIVE_FOLDER%" "%CFG_LOGS_FOLDER%" /FP /NS /NC /NDL /NJH /NJS /NP /R:0 /W:0`) do (
-    if exist "%%~fF" (
-        call :HandleCandidateSourceFile "%%~fF" "%%~nxF" "%%~zF"
+rem Stream matching files with UTC LastWriteTime (/TS) sorted ascending (oldest first)
+%ROBO_EXE% "%CUR_SRC_ROOT%" "%ROBO_DUMMY_DST%" "%ROBO_PATTERN%" /L %ROBO_SUB% %ROBO_AGE% /XJ /XD "%CFG_ARCHIVE_FOLDER%" "%CFG_LOGS_FOLDER%" /TS /FP /NS /NC /NDL /NJH /NJS /NP /R:0 /W:0 | "%SORT_EXE%" > "%S1_SORTED_FILE%"
+
+if not exist "%S1_SORTED_FILE%" exit /b 0
+for /f "usebackq tokens=1,2* delims=	 " %%A in ("%S1_SORTED_FILE%") do (
+    if exist "%%~fC" (
+        call :HandleCandidateSourceFile "%%~fC" "%%~nxC" "%%~zC" "%%A %%B"
+        if errorlevel 99 goto :AfterStage1Single
     )
-    if "%STAGE1_LIMIT_REACHED%"=="1" exit /b 0
+)
+:AfterStage1Single
+exit /b 0
+
+:ProcessMultiSourceSorted
+(
+    call :CollectAllMultiSources
+) > "%S1_CAND_FILE%"
+
+if not exist "%S1_CAND_FILE%" exit /b 0
+set "S1_CAND_SIZE=0"
+for %%Z in ("%S1_CAND_FILE%") do set "S1_CAND_SIZE=%%~zZ"
+if "%S1_CAND_SIZE%"=="" set "S1_CAND_SIZE=0"
+if "%S1_CAND_SIZE%"=="0" exit /b 0
+
+"%SORT_EXE%" "%S1_CAND_FILE%" /O "%S1_SORTED_FILE%"
+if not exist "%S1_SORTED_FILE%" exit /b 0
+
+for /f "usebackq tokens=1,2* delims=|" %%A in ("%S1_SORTED_FILE%") do (
+    call :SelectSourceMeta "%%~B"
+    if exist "%%~fC" (
+        call :HandleCandidateSourceFile "%%~fC" "%%~nxC" "%%~zC" "%%~A"
+        if errorlevel 99 goto :AfterStage1Multi
+    )
+)
+:AfterStage1Multi
+exit /b 0
+
+:CollectAllMultiSources
+set "CAMS_I=1"
+:CamsLoop
+if %CAMS_I% GTR %SRC_INDEX% exit /b 0
+call :CollectOneMultiSource %CAMS_I%
+set /a "CAMS_I+=1"
+goto :CamsLoop
+
+:CollectOneMultiSource
+set "COMS_IDX=%~1"
+call set "COMS_EXISTS=%%SRC_EXISTS_%COMS_IDX%%%"
+if not "%COMS_EXISTS%"=="1" exit /b 0
+call :SelectSourceMeta %COMS_IDX%
+
+set "ROBO_SUB="
+if /i "%CFG_INCLUDE_SUBFOLDERS%"=="true" set "ROBO_SUB=/S"
+set "ROBO_AGE="
+if %CFG_DAYS_BEFORE_ARCHIVE% GTR 0 set "ROBO_AGE=/MINAGE:%CFG_DAYS_BEFORE_ARCHIVE%"
+set "ROBO_PATTERN=*"
+if /i "%CFG_NAME_FILTER_MODE%"=="Wildcard" set "ROBO_PATTERN=%CFG_NAME_PATTERN%"
+set "ROBO_DUMMY_DST=%CUR_SRC_ROOT%\.__fa_nonexistent_dst__"
+
+for /f "usebackq tokens=1,2* delims=	 " %%A in (`%ROBO_EXE% "%CUR_SRC_ROOT%" "%ROBO_DUMMY_DST%" "%ROBO_PATTERN%" /L %ROBO_SUB% %ROBO_AGE% /XJ /XD "%CFG_ARCHIVE_FOLDER%" "%CFG_LOGS_FOLDER%" /TS /FP /NS /NC /NDL /NJH /NJS /NP /R:0 /W:0`) do (
+    if exist "%%~fC" (
+        call :EmitS1Cand "%%A" "%%B" "%%C"
+    )
+)
+exit /b 0
+
+:EmitS1Cand
+set "_D=%~1"
+set "_T=%~2"
+set "_P=%~3"
+setlocal EnableDelayedExpansion
+echo(!_D! !_T!^|!CUR_SRC_IDX!^|!_P!
+endlocal
+exit /b 0
+
+:SelectSourceMeta
+setlocal EnableDelayedExpansion
+set "_R=!SRC_ROOT_%~1!"
+set "_L=!SRC_LABEL_%~1!"
+for /f "delims=" %%A in ("!_R!") do (
+    for /f "delims=" %%B in ("!_L!") do (
+        endlocal
+        set "CUR_SRC_IDX=%~1"
+        set "CUR_SRC_ROOT=%%A"
+        set "CUR_SRC_LABEL=%%B"
+    )
 )
 exit /b 0
 
@@ -441,9 +549,15 @@ exit /b 0
 set "CAND_PATH=%~1"
 set "CAND_NAME=%~2"
 set "CAND_SIZE=%~3"
+set "CAND_MOD=%~4"
 if "%CAND_SIZE%"=="" set "CAND_SIZE=0"
+if "%CAND_MOD%"=="" (
+    set "CAND_MOD=-"
+) else (
+    set "CAND_MOD=%CAND_MOD:/=-%"
+)
 
-if "%STAGE1_LIMIT_REACHED%"=="1" exit /b 0
+if "%STAGE1_LIMIT_REACHED%"=="1" exit /b 99
 
 rem Skip lock and internal temporary staging files
 if /i "%CAND_NAME%"=="FileArchiver.lock" exit /b 0
@@ -464,9 +578,9 @@ if %CFG_MAX_FILES_TO_DELETE_PER_RUN% GTR 0 (
     ) else (
         set /a "S1_COMMITTED=STAT_SOURCE_REMOVED + BATCH_STAGED_COUNT"
     )
-    call :CheckStage1Limit "%CAND_PATH%" "%CAND_SIZE%"
+    call :CheckStage1Limit "%CAND_PATH%" "%CAND_SIZE%" "%CAND_MOD%"
 )
-if "%STAGE1_LIMIT_REACHED%"=="1" exit /b 0
+if "%STAGE1_LIMIT_REACHED%"=="1" exit /b 99
 
 rem Compute relative path beneath CUR_SRC_ROOT
 call :GetRelativePath "%CUR_SRC_ROOT%" "%CAND_PATH%" REL_PATH
@@ -474,23 +588,23 @@ call :GetParentRelDir "%REL_PATH%" REL_DIR
 
 rem Dispatch to Stage 1 mode
 if /i "%CFG_ENABLE_ZIP%"=="false" (
-    call :Stage1MoveRaw "%CAND_PATH%" "%CAND_NAME%" "%CAND_SIZE%" "%REL_DIR%"
+    call :Stage1MoveRaw "%CAND_PATH%" "%CAND_NAME%" "%CAND_SIZE%" "%REL_DIR%" "%CAND_MOD%"
     exit /b 0
 )
 
 if "%IS_BATCH_ZIP%"=="1" (
-    call :Stage1BatchStage "%CAND_PATH%" "%CAND_NAME%" "%CAND_SIZE%" "%REL_PATH%"
+    call :Stage1BatchStage "%CAND_PATH%" "%CAND_NAME%" "%CAND_SIZE%" "%REL_PATH%" "%CAND_MOD%"
     exit /b 0
 )
 
-call :Stage1IndividualZip "%CAND_PATH%" "%CAND_NAME%" "%CAND_SIZE%" "%REL_DIR%"
+call :Stage1IndividualZip "%CAND_PATH%" "%CAND_NAME%" "%CAND_SIZE%" "%REL_DIR%" "%CAND_MOD%"
 exit /b 0
 
 :CheckStage1Limit
 if %S1_COMMITTED% GEQ %CFG_MAX_FILES_TO_DELETE_PER_RUN% (
     set "STAGE1_LIMIT_REACHED=1"
     set "STAT_LIMIT_REACHED=true"
-    call :LogEntry "LIMIT_REACHED" "%~1" "-" "%~2" "0" "MAX_FILES_TO_DELETE_PER_RUN (%CFG_MAX_FILES_TO_DELETE_PER_RUN%) reached during Stage 1; remaining source files deferred to next run."
+    call :LogEntry "LIMIT_REACHED" "%~1" "-" "%~2" "0" "MAX_FILES_TO_DELETE_PER_RUN (%CFG_MAX_FILES_TO_DELETE_PER_RUN%) reached during Stage 1; remaining source files deferred to next run." "%~3"
 )
 exit /b 0
 
@@ -506,6 +620,8 @@ set "M_SRC=%~1"
 set "M_NAME=%~2"
 set "M_SIZE=%~3"
 set "M_RELDIR=%~4"
+set "M_MOD=%~5"
+if "%M_MOD%"=="" set "M_MOD=-"
 
 call :BuildDestDir "%M_RELDIR%" M_DESTDIR
 call :GetUniqueFilePath "%M_DESTDIR%\%M_NAME%" M_DEST
@@ -513,7 +629,7 @@ call :GetUniqueFilePath "%M_DESTDIR%\%M_NAME%" M_DEST
 if "%WHATIF%"=="1" (
     set /a "STAT_WHATIF_ARCHIVE+=1"
     echo What if: Move "%M_SRC%" to "%M_DEST%"
-    call :LogEntry "WHATIF_MOVE_TO_ARCHIVE" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "%M_SIZE%" "Dry-run: would copy, verify size, and delete source file"
+    call :LogEntry "WHATIF_MOVE_TO_ARCHIVE" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "%M_SIZE%" "Dry-run: would copy, verify size, and delete source file" "%M_MOD%"
     exit /b 0
 )
 
@@ -521,7 +637,7 @@ rem Test exclusive lock BEFORE copying (renaming to self preserves timestamps)
 ren "%M_SRC%" "%M_NAME%" >nul 2>&1
 if errorlevel 1 (
     set /a "STAT_SKIPPED_LOCKED+=1"
-    call :LogEntry "SKIPPED_LOCKED" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Source file is locked or in use by another process"
+    call :LogEntry "SKIPPED_LOCKED" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Source file is locked or in use by another process" "%M_MOD%"
     exit /b 0
 )
 
@@ -532,7 +648,7 @@ copy /b /y "%M_SRC%" "%M_TMP%" >nul 2>&1
 if errorlevel 1 (
     if exist "%M_TMP%" del /f /q "%M_TMP%" >nul 2>&1
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Copy to archive failed (source preserved)"
+    call :LogEntry "ERROR" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Copy to archive failed (source preserved)" "%M_MOD%"
     exit /b 0
 )
 
@@ -542,7 +658,7 @@ for %%Z in ("%M_TMP%") do set "M_COPY_SIZE=%%~zZ"
 if not "%M_COPY_SIZE%"=="%M_SIZE%" (
     del /f /q "%M_TMP%" >nul 2>&1
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Verification failed: size mismatch after copy (source preserved)"
+    call :LogEntry "ERROR" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Verification failed: size mismatch after copy (source preserved)" "%M_MOD%"
     exit /b 0
 )
 
@@ -552,7 +668,7 @@ ren "%M_TMP%" "%M_DEST_NAME%" >nul 2>&1
 if errorlevel 1 (
     del /f /q "%M_TMP%" >nul 2>&1
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Failed to finalize archive filename (source preserved)"
+    call :LogEntry "ERROR" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Failed to finalize archive filename (source preserved)" "%M_MOD%"
     exit /b 0
 )
 
@@ -562,7 +678,7 @@ if exist "%M_SRC%" (
     rem Roll back newly archived copy so next run does not duplicate
     del /f /q "%M_DEST%" >nul 2>&1
     set /a "STAT_SKIPPED_LOCKED+=1"
-    call :LogEntry "SKIPPED_LOCKED" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Source could not be deleted after copy (rolled back archive copy)"
+    call :LogEntry "SKIPPED_LOCKED" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "0" "Source could not be deleted after copy (rolled back archive copy)" "%M_MOD%"
     exit /b 0
 )
 
@@ -571,7 +687,7 @@ set /a "STAT_SOURCE_REMOVED+=1"
 set /a "STAT_ARCHIVES_CREATED+=1"
 call :AddBigInt "%STAT_ORIG_BYTES%" "%M_SIZE%" STAT_ORIG_BYTES
 call :AddBigInt "%STAT_ARCH_BYTES%" "%M_COPY_SIZE%" STAT_ARCH_BYTES
-call :LogEntry "MOVED_TO_ARCHIVE" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "%M_COPY_SIZE%" "Copied, size-verified, and source removed"
+call :LogEntry "MOVED_TO_ARCHIVE" "%M_SRC%" "%M_DEST%" "%M_SIZE%" "%M_COPY_SIZE%" "Copied, size-verified, and source removed" "%M_MOD%"
 exit /b 0
 
 rem ----------------------------------------------------------------------------
@@ -582,6 +698,8 @@ set "Z_SRC=%~1"
 set "Z_NAME=%~2"
 set "Z_SIZE=%~3"
 set "Z_RELDIR=%~4"
+set "Z_MOD=%~5"
+if "%Z_MOD%"=="" set "Z_MOD=-"
 
 call :BuildDestDir "%Z_RELDIR%" Z_DESTDIR
 call :GetUniqueFilePath "%Z_DESTDIR%\%Z_NAME%.zip" Z_DEST
@@ -589,7 +707,7 @@ call :GetUniqueFilePath "%Z_DESTDIR%\%Z_NAME%.zip" Z_DEST
 if "%WHATIF%"=="1" (
     set /a "STAT_WHATIF_ARCHIVE+=1"
     echo What if: Compress "%Z_SRC%" to "%Z_DEST%" and remove source
-    call :LogEntry "WHATIF_ZIP_AND_REMOVE" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Dry-run: would compress via tar.exe, verify CRC, and delete source file"
+    call :LogEntry "WHATIF_ZIP_AND_REMOVE" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Dry-run: would compress via tar.exe, verify CRC, and delete source file" "%Z_MOD%"
     exit /b 0
 )
 
@@ -597,7 +715,7 @@ rem Test exclusive lock BEFORE compressing (preserves timestamps)
 ren "%Z_SRC%" "%Z_NAME%" >nul 2>&1
 if errorlevel 1 (
     set /a "STAT_SKIPPED_LOCKED+=1"
-    call :LogEntry "SKIPPED_LOCKED" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Source file is locked or in use by another process"
+    call :LogEntry "SKIPPED_LOCKED" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Source file is locked or in use by another process" "%Z_MOD%"
     exit /b 0
 )
 
@@ -611,7 +729,7 @@ set "Z_TMP=%Z_DEST%.fa.tmp"
 if errorlevel 1 (
     if exist "%Z_TMP%" del /f /q "%Z_TMP%" >nul 2>&1
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "tar.exe compression failed (source preserved)"
+    call :LogEntry "ERROR" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "tar.exe compression failed (source preserved)" "%Z_MOD%"
     exit /b 0
 )
 
@@ -622,7 +740,7 @@ if "%Z_COMP_SIZE%"=="" set "Z_COMP_SIZE=0"
 if "%Z_COMP_SIZE%"=="0" (
     del /f /q "%Z_TMP%" >nul 2>&1
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Verification failed: archive is 0 bytes (source preserved)"
+    call :LogEntry "ERROR" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Verification failed: archive is 0 bytes (source preserved)" "%Z_MOD%"
     exit /b 0
 )
 
@@ -630,7 +748,7 @@ if "%Z_COMP_SIZE%"=="0" (
 if errorlevel 1 (
     del /f /q "%Z_TMP%" >nul 2>&1
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Verification failed: archive failed tar.exe CRC/decompression check (source preserved)"
+    call :LogEntry "ERROR" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Verification failed: archive failed tar.exe CRC/decompression check (source preserved)" "%Z_MOD%"
     exit /b 0
 )
 
@@ -640,7 +758,7 @@ ren "%Z_TMP%" "%Z_DEST_NAME%" >nul 2>&1
 if errorlevel 1 (
     del /f /q "%Z_TMP%" >nul 2>&1
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Failed to rename verified archive (source preserved)"
+    call :LogEntry "ERROR" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Failed to rename verified archive (source preserved)" "%Z_MOD%"
     exit /b 0
 )
 
@@ -649,7 +767,7 @@ del /f /q "%Z_SRC%" >nul 2>&1
 if exist "%Z_SRC%" (
     del /f /q "%Z_DEST%" >nul 2>&1
     set /a "STAT_SKIPPED_LOCKED+=1"
-    call :LogEntry "SKIPPED_LOCKED" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Source became locked before deletion (rolled back archive)"
+    call :LogEntry "SKIPPED_LOCKED" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "0" "Source became locked before deletion (rolled back archive)" "%Z_MOD%"
     exit /b 0
 )
 
@@ -658,7 +776,7 @@ set /a "STAT_SOURCE_REMOVED+=1"
 set /a "STAT_ARCHIVES_CREATED+=1"
 call :AddBigInt "%STAT_ORIG_BYTES%" "%Z_SIZE%" STAT_ORIG_BYTES
 call :AddBigInt "%STAT_ARCH_BYTES%" "%Z_COMP_SIZE%" STAT_ARCH_BYTES
-call :LogEntry "ZIPPED_AND_REMOVED" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "%Z_COMP_SIZE%" "Archive verified via tar.exe and source removed"
+call :LogEntry "ZIPPED_AND_REMOVED" "%Z_SRC%" "%Z_DEST%" "%Z_SIZE%" "%Z_COMP_SIZE%" "Archive verified via tar.exe and source removed" "%Z_MOD%"
 exit /b 0
 
 rem ----------------------------------------------------------------------------
@@ -669,6 +787,8 @@ set "B_SRC=%~1"
 set "B_NAME=%~2"
 set "B_SIZE=%~3"
 set "B_RELPATH=%~4"
+set "B_MOD=%~5"
+if "%B_MOD%"=="" set "B_MOD=-"
 
 if "%BATCH_FINAL_ZIP%"=="" (
     call :GetUniqueFilePath "%CFG_ARCHIVE_FOLDER%\Archive_%RUN_STAMP%.zip" BATCH_FINAL_ZIP
@@ -677,7 +797,7 @@ if "%BATCH_FINAL_ZIP%"=="" (
 if "%WHATIF%"=="1" (
     set /a "STAT_WHATIF_ARCHIVE+=1"
     echo What if: Add "%B_SRC%" to batch archive "%BATCH_FINAL_ZIP%" and remove source
-    call :LogEntry "WHATIF_ZIP_AND_REMOVE" "%B_SRC%" "%BATCH_FINAL_ZIP%" "%B_SIZE%" "0" "Dry-run: would bundle in batch zip, verify CRC, and delete source file"
+    call :LogEntry "WHATIF_ZIP_AND_REMOVE" "%B_SRC%" "%BATCH_FINAL_ZIP%" "%B_SIZE%" "0" "Dry-run: would bundle in batch zip, verify CRC, and delete source file" "%B_MOD%"
     exit /b 0
 )
 
@@ -685,7 +805,7 @@ rem Test exclusive lock BEFORE staging (preserves timestamps)
 ren "%B_SRC%" "%B_NAME%" >nul 2>&1
 if errorlevel 1 (
     set /a "STAT_SKIPPED_LOCKED+=1"
-    call :LogEntry "SKIPPED_LOCKED" "%B_SRC%" "%BATCH_FINAL_ZIP%" "%B_SIZE%" "0" "Source file is locked or in use by another process"
+    call :LogEntry "SKIPPED_LOCKED" "%B_SRC%" "%BATCH_FINAL_ZIP%" "%B_SIZE%" "0" "Source file is locked or in use by another process" "%B_MOD%"
     exit /b 0
 )
 
@@ -716,13 +836,13 @@ copy /b /y "%B_SRC%" "%B_STAGE_FILE%" >nul 2>&1
 if errorlevel 1 (
     if exist "%B_STAGE_FILE%" del /f /q "%B_STAGE_FILE%" >nul 2>&1
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%B_SRC%" "%BATCH_FINAL_ZIP%" "%B_SIZE%" "0" "Failed to stage file for batch archive (source preserved)"
+    call :LogEntry "ERROR" "%B_SRC%" "%BATCH_FINAL_ZIP%" "%B_SIZE%" "0" "Failed to stage file for batch archive (source preserved)" "%B_MOD%"
     exit /b 0
 )
 
-rem Record staged file in manifest: Size|SourcePath
+rem Record staged file in manifest: Size|DateModified|SourcePath
 setlocal EnableDelayedExpansion
->> "!BATCH_MANIFEST!" echo(!B_SIZE!^|!B_SRC!
+>> "!BATCH_MANIFEST!" echo(!B_SIZE!^|!B_MOD!^|!B_SRC!
 endlocal
 set /a "BATCH_STAGED_COUNT+=1"
 exit /b 0
@@ -772,26 +892,28 @@ set /a "STAT_ARCHIVES_CREATED+=1"
 call :AddBigInt "%STAT_ARCH_BYTES%" "%B_COMP_SIZE%" STAT_ARCH_BYTES
 
 rem Delete each verified source file recorded in manifest
-for /f "usebackq tokens=1* delims=|" %%A in ("%BATCH_MANIFEST%") do (
-    call :DeleteVerifiedBatchSource "%%~B" "%%~A"
+for /f "usebackq tokens=1,2* delims=|" %%A in ("%BATCH_MANIFEST%") do (
+    call :DeleteVerifiedBatchSource "%%~C" "%%~A" "%%~B"
 )
 exit /b 0
 
 :DeleteVerifiedBatchSource
 set "BS_PATH=%~1"
 set "BS_SIZE=%~2"
+set "BS_MOD=%~3"
+if "%BS_MOD%"=="" set "BS_MOD=-"
 set /a "STAT_FILES_ARCHIVED+=1"
 call :AddBigInt "%STAT_ORIG_BYTES%" "%BS_SIZE%" STAT_ORIG_BYTES
 
 del /f /q "%BS_PATH%" >nul 2>&1
 if exist "%BS_PATH%" (
     set /a "STAT_SKIPPED_LOCKED+=1"
-    call :LogEntry "SKIPPED_LOCKED" "%BS_PATH%" "%BATCH_FINAL_ZIP%" "%BS_SIZE%" "0" "Archived in batch, but source was locked during deletion"
+    call :LogEntry "SKIPPED_LOCKED" "%BS_PATH%" "%BATCH_FINAL_ZIP%" "%BS_SIZE%" "0" "Archived in batch, but source was locked during deletion" "%BS_MOD%"
     exit /b 0
 )
 
 set /a "STAT_SOURCE_REMOVED+=1"
-call :LogEntry "ZIPPED_AND_REMOVED" "%BS_PATH%" "%BATCH_FINAL_ZIP%" "%BS_SIZE%" "0" "Batch archive verified via tar.exe and source removed"
+call :LogEntry "ZIPPED_AND_REMOVED" "%BS_PATH%" "%BATCH_FINAL_ZIP%" "%BS_SIZE%" "0" "Batch archive verified via tar.exe and source removed" "%BS_MOD%"
 exit /b 0
 
 
@@ -806,21 +928,33 @@ set "ARCH_AGE="
 if %CFG_DAYS_BEFORE_DELETE% GTR 0 set "ARCH_AGE=/MINAGE:%CFG_DAYS_BEFORE_DELETE%"
 set "ARCH_DUMMY_DST=%CFG_ARCHIVE_FOLDER%\.__fa_nonexistent_dst__"
 
-for /f "usebackq tokens=* delims=	 " %%F in (`%ROBO_EXE% "%CFG_ARCHIVE_FOLDER%" "%ARCH_DUMMY_DST%" "%ARCH_PATTERN%" /L /S %ARCH_AGE% /XJ /XD "%CFG_LOGS_FOLDER%" /FP /NS /NC /NDL /NJH /NJS /NP /R:0 /W:0`) do (
-    if exist "%%~fF" (
-        call :HandleExpiredArchive "%%~fF" "%%~nxF" "%%~zF"
+rem Stream expired archives with UTC LastWriteTime (/TS) sorted ascending (oldest first)
+%ROBO_EXE% "%CFG_ARCHIVE_FOLDER%" "%ARCH_DUMMY_DST%" "%ARCH_PATTERN%" /L /S %ARCH_AGE% /XJ /XD "%CFG_LOGS_FOLDER%" /TS /FP /NS /NC /NDL /NJH /NJS /NP /R:0 /W:0 | "%SORT_EXE%" > "%S2_SORTED_FILE%"
+
+if not exist "%S2_SORTED_FILE%" exit /b 0
+for /f "usebackq tokens=1,2* delims=	 " %%A in ("%S2_SORTED_FILE%") do (
+    if exist "%%~fC" (
+        call :HandleExpiredArchive "%%~fC" "%%~nxC" "%%~zC" "%%A %%B"
+        if errorlevel 99 goto :AfterPurgeExpiredArchives
     )
-    if "%STAGE2_LIMIT_REACHED%"=="1" exit /b 0
 )
+:AfterPurgeExpiredArchives
+if exist "%S2_SORTED_FILE%" del /f /q "%S2_SORTED_FILE%" >nul 2>&1
 exit /b 0
 
 :HandleExpiredArchive
 set "EA_PATH=%~1"
 set "EA_NAME=%~2"
 set "EA_SIZE=%~3"
+set "EA_MOD=%~4"
 if "%EA_SIZE%"=="" set "EA_SIZE=0"
+if "%EA_MOD%"=="" (
+    set "EA_MOD=-"
+) else (
+    set "EA_MOD=%EA_MOD:/=-%"
+)
 
-if "%STAGE2_LIMIT_REACHED%"=="1" exit /b 0
+if "%STAGE2_LIMIT_REACHED%"=="1" exit /b 99
 if /i "%EA_NAME%"=="FileArchiver.lock" exit /b 0
 if /i "%EA_NAME:~-7%"==".fa.tmp" exit /b 0
 
@@ -831,14 +965,14 @@ if %CFG_MAX_FILES_TO_DELETE_PER_RUN% GTR 0 (
     ) else (
         set /a "S2_COMMITTED=STAT_SOURCE_REMOVED + STAT_ARCHIVES_PURGED"
     )
-    call :CheckStage2Limit "%EA_PATH%" "%EA_SIZE%"
+    call :CheckStage2Limit "%EA_PATH%" "%EA_SIZE%" "%EA_MOD%"
 )
-if "%STAGE2_LIMIT_REACHED%"=="1" exit /b 0
+if "%STAGE2_LIMIT_REACHED%"=="1" exit /b 99
 
 if "%WHATIF%"=="1" (
     set /a "STAT_WHATIF_PURGE+=1"
     echo What if: Permanently delete expired archive "%EA_PATH%"
-    call :LogEntry "WHATIF_ARCHIVE_DELETED" "%EA_PATH%" "-" "%EA_SIZE%" "%EA_SIZE%" "Dry-run: would delete expired archive older than %CFG_DAYS_BEFORE_DELETE% days"
+    call :LogEntry "WHATIF_ARCHIVE_DELETED" "%EA_PATH%" "-" "%EA_SIZE%" "%EA_SIZE%" "Dry-run: would delete expired archive older than %CFG_DAYS_BEFORE_DELETE% days" "%EA_MOD%"
     exit /b 0
 )
 
@@ -846,27 +980,27 @@ rem Test lock before deleting
 ren "%EA_PATH%" "%EA_NAME%" >nul 2>&1
 if errorlevel 1 (
     set /a "STAT_SKIPPED_LOCKED+=1"
-    call :LogEntry "SKIPPED_LOCKED" "%EA_PATH%" "-" "%EA_SIZE%" "0" "Expired archive is locked or in use"
+    call :LogEntry "SKIPPED_LOCKED" "%EA_PATH%" "-" "%EA_SIZE%" "0" "Expired archive is locked or in use" "%EA_MOD%"
     exit /b 0
 )
 
 del /f /q "%EA_PATH%" >nul 2>&1
 if exist "%EA_PATH%" (
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%EA_PATH%" "-" "%EA_SIZE%" "0" "Failed to delete expired archive"
+    call :LogEntry "ERROR" "%EA_PATH%" "-" "%EA_SIZE%" "0" "Failed to delete expired archive" "%EA_MOD%"
     exit /b 0
 )
 
 set /a "STAT_ARCHIVES_PURGED+=1"
 call :AddBigInt "%STAT_PURGED_BYTES%" "%EA_SIZE%" STAT_PURGED_BYTES
-call :LogEntry "ARCHIVE_DELETED" "%EA_PATH%" "-" "%EA_SIZE%" "%EA_SIZE%" "Expired archive older than %CFG_DAYS_BEFORE_DELETE% days"
+call :LogEntry "ARCHIVE_DELETED" "%EA_PATH%" "-" "%EA_SIZE%" "%EA_SIZE%" "Expired archive older than %CFG_DAYS_BEFORE_DELETE% days" "%EA_MOD%"
 exit /b 0
 
 :CheckStage2Limit
 if %S2_COMMITTED% GEQ %CFG_MAX_FILES_TO_DELETE_PER_RUN% (
     set "STAGE2_LIMIT_REACHED=1"
     set "STAT_LIMIT_REACHED=true"
-    call :LogEntry "LIMIT_REACHED" "%~1" "-" "%~2" "%~2" "MAX_FILES_TO_DELETE_PER_RUN (%CFG_MAX_FILES_TO_DELETE_PER_RUN%) reached during Stage 2; remaining expired archives deferred to next run."
+    call :LogEntry "LIMIT_REACHED" "%~1" "-" "%~2" "%~2" "MAX_FILES_TO_DELETE_PER_RUN (%CFG_MAX_FILES_TO_DELETE_PER_RUN%) reached during Stage 2; remaining expired archives deferred to next run." "%~3"
 )
 exit /b 0
 
@@ -923,9 +1057,9 @@ set "LOG_AGE="
 if %CFG_LOG_RETENTION_DAYS% GTR 0 set "LOG_AGE=/MINAGE:%CFG_LOG_RETENTION_DAYS%"
 set "LOG_DUMMY_DST=%CFG_LOGS_FOLDER%\.__fa_nonexistent_dst__"
 
-for /f "usebackq tokens=* delims=	 " %%F in (`%ROBO_EXE% "%CFG_LOGS_FOLDER%" "%LOG_DUMMY_DST%" "FileArchiver_*.log" /L %LOG_AGE% /XJ /FP /NS /NC /NDL /NJH /NJS /NP /R:0 /W:0`) do (
-    if exist "%%~fF" (
-        call :HandleExpiredLog "%%~fF" "%%~zF"
+for /f "usebackq tokens=1,2* delims=	 " %%A in (`%ROBO_EXE% "%CFG_LOGS_FOLDER%" "%LOG_DUMMY_DST%" "FileArchiver_*.log" /L %LOG_AGE% /XJ /TS /FP /NS /NC /NDL /NJH /NJS /NP /R:0 /W:0`) do (
+    if exist "%%~fC" (
+        call :HandleExpiredLog "%%~fC" "%%~zC" "%%A %%B"
     )
 )
 exit /b 0
@@ -933,26 +1067,32 @@ exit /b 0
 :HandleExpiredLog
 set "EL_PATH=%~1"
 set "EL_SIZE=%~2"
+set "EL_MOD=%~3"
 if "%EL_SIZE%"=="" set "EL_SIZE=0"
+if "%EL_MOD%"=="" (
+    set "EL_MOD=-"
+) else (
+    set "EL_MOD=%EL_MOD:/=-%"
+)
 
 rem Never delete the active run's log file
 if /i "%EL_PATH%"=="%LOG_FILE%" exit /b 0
 
 if "%WHATIF%"=="1" (
     echo What if: Delete expired log file "%EL_PATH%"
-    call :LogEntry "WHATIF_LOG_DELETED" "%EL_PATH%" "-" "%EL_SIZE%" "0" "Dry-run: would delete expired log older than %CFG_LOG_RETENTION_DAYS% days"
+    call :LogEntry "WHATIF_LOG_DELETED" "%EL_PATH%" "-" "%EL_SIZE%" "0" "Dry-run: would delete expired log older than %CFG_LOG_RETENTION_DAYS% days" "%EL_MOD%"
     exit /b 0
 )
 
 del /f /q "%EL_PATH%" >nul 2>&1
 if exist "%EL_PATH%" (
     set /a "STAT_ERRORS+=1"
-    call :LogEntry "ERROR" "%EL_PATH%" "-" "%EL_SIZE%" "0" "Failed to delete expired log file"
+    call :LogEntry "ERROR" "%EL_PATH%" "-" "%EL_SIZE%" "0" "Failed to delete expired log file" "%EL_MOD%"
     exit /b 0
 )
 
 set /a "STAT_LOGS_PURGED+=1"
-call :LogEntry "LOG_DELETED" "%EL_PATH%" "-" "%EL_SIZE%" "0" "Expired log older than %CFG_LOG_RETENTION_DAYS% days"
+call :LogEntry "LOG_DELETED" "%EL_PATH%" "-" "%EL_SIZE%" "0" "Expired log older than %CFG_LOG_RETENTION_DAYS% days" "%EL_MOD%"
 exit /b 0
 
 
@@ -1193,6 +1333,8 @@ set "LE_DEST=%~3"
 set "LE_OSZ=%~4"
 set "LE_ASZ=%~5"
 set "LE_MSG=%~6"
+set "LE_DM=%~7"
+if "%LE_DM%"=="" set "LE_DM=-"
 rem Fast timestamp (zero child process spawns unless calendar date rolled over)
 if not "%DATE%"=="%_CACHED_RAW_DATE%" (
     call :ResolveIsoDate _CACHED_ISO_DATE
@@ -1201,7 +1343,7 @@ if not "%DATE%"=="%_CACHED_RAW_DATE%" (
 set "LE_TIME=%TIME: =0%"
 set "LE_TIME=%LE_TIME:,=.%"
 setlocal EnableDelayedExpansion
-set "LE_LINE=!_CACHED_ISO_DATE! !LE_TIME! | !LE_ACT! | !LE_ORIG! | !LE_DEST! | !LE_OSZ! | !LE_ASZ! | !LE_MSG!"
+set "LE_LINE=!_CACHED_ISO_DATE! !LE_TIME! | !LE_DM! | !LE_ACT! | !LE_ORIG! | !LE_DEST! | !LE_OSZ! | !LE_ASZ! | !LE_MSG!"
 >> "!LOG_FILE!" echo(!LE_LINE!
 if "!VERBOSE!"=="1" echo(!LE_LINE!
 endlocal

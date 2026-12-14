@@ -88,7 +88,7 @@ FileArchiver runs a safe, automated **two-stage retention lifecycle** designed f
    - **Filename Filter:** Matches against each file's basename (case-insensitive) using either:
      - `Wildcard` (e.g., `*_report*.csv`), or
      - `Regex` (e.g., `^log_\d{8}\.txt$`).
-   - **Age Filter:** Compares either `CreationTime` or `LastWriteTime` against `RunStart - DaysBeforeArchive`. Only files strictly older than the threshold are selected.
+   - **Age Filter & Oldest-First Ordering:** Compares either `CreationTime` or `LastWriteTime` against `RunStart - DaysBeforeArchive`, then sorts all matching candidates chronologically (oldest first across all `SourceFolders`, and oldest first in Stage 2 `ArchiveFolder` cleanup) before applying `MaxFilesToDeletePerRun`.
 3. **High-Speed Compression (`[System.IO.Compression.ZipFile]`)**
    - Opens each source file with `FileShare.None` (exclusive read lock) so files actively held open or being written to by another process are cleanly skipped (`SKIPPED_LOCKED`) without corrupting the archive or halting the batch.
    - Streams bytes using a reusable 64 KB buffer into an atomic `.tmp` archive at `CompressionLevel::Optimal`.
@@ -289,7 +289,7 @@ Each execution creates a UTF-8 (no BOM) timestamped log file in `LogsFolder`:
 Every file action is streamed to disk immediately as a pipe-delimited record:
 
 ```text
-Timestamp | Action | OriginalPath | DestinationPath | OriginalSizeBytes | CompressedSizeBytes | Details
+Timestamp | DateModified | Action | OriginalPath | DestinationPath | OriginalSizeBytes | CompressedSizeBytes | Details
 ```
 
 ### Action Types
@@ -323,11 +323,11 @@ MaxFilesToDeleteRun  : 1000
 ArchiveFolder        : C:\Data\Archive
 SourceFolders        : C:\Data\Incoming; C:\Data\Exports
 --------------------------------------------------------------------------------
-Timestamp | Action | OriginalPath | DestinationPath | OriginalSizeBytes | CompressedSizeBytes | Details
-2026-12-08 02:00:01.210 | ZIPPED_AND_REMOVED | C:\Data\Incoming\q1_report.csv | C:\Data\Archive\Incoming\q1_report.csv.zip | 4015 | 318 | Archive verified and source removed
-2026-12-08 02:00:01.215 | SKIPPED_LOCKED | C:\Data\Exports\active_report.csv | C:\Data\Archive\Exports\active_report.csv.zip | 12800 | 0 | Source file is locked or in use: The process cannot access the file...
-2026-12-08 02:00:01.229 | ARCHIVE_DELETED | C:\Data\Archive\Old\jan_report.csv.zip | - | 98420 | 98420 | Expired archive older than 90 days
-2026-12-08 02:00:01.233 | EMPTY_DIR_REMOVED | C:\Data\Archive\Old | - | 0 | 0 | Removed empty subdirectory
+Timestamp | DateModified | Action | OriginalPath | DestinationPath | OriginalSizeBytes | CompressedSizeBytes | Details
+2026-12-08 02:00:01.210 | 2026-11-01 14:22:10 | ZIPPED_AND_REMOVED | C:\Data\Incoming\q1_report.csv | C:\Data\Archive\Incoming\q1_report.csv.zip | 4015 | 318 | Archive verified and source removed
+2026-12-08 02:00:01.215 | 2026-10-15 09:05:33 | SKIPPED_LOCKED | C:\Data\Exports\active_report.csv | C:\Data\Archive\Exports\active_report.csv.zip | 12800 | 0 | Source file is locked or in use: The process cannot access the file...
+2026-12-08 02:00:01.229 | 2026-09-01 02:00:05 | ARCHIVE_DELETED | C:\Data\Archive\Old\jan_report.csv.zip | - | 98420 | 98420 | Expired archive older than 90 days
+2026-12-08 02:00:01.233 | - | EMPTY_DIR_REMOVED | C:\Data\Archive\Old | - | 0 | 0 | Removed empty subdirectory
 --------------------------------------------------------------------------------
 === RUN SUMMARY ===
 Run End Time                : 2026-12-08 02:00:01.245

@@ -20,7 +20,7 @@ config.*.json
 config.local.ini
 config.*.ini
 *.local.ini
-._fa_batch_*
+._fa_*
 
 # ==============================================================================
 # Windows OS Files

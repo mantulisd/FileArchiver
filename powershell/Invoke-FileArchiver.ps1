@@ -480,16 +480,20 @@ function Write-AuditLogEntry {
         [long]$CompressedSize = 0,
 
         [Parameter(Mandatory = $false)]
-        [string]$Details = ''
+        [string]$Details = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$DateModified = '-'
     )
 
     $timestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')
+    $safeDateMod = if ([string]::IsNullOrEmpty($DateModified)) { '-' } else { $DateModified -replace '[\r\n|]+', ' ' }
     $safeOrig = if ([string]::IsNullOrEmpty($OriginalPath)) { '-' } else { $OriginalPath -replace '[\r\n|]+', ' ' }
     $safeDest = if ([string]::IsNullOrEmpty($DestinationPath)) { '-' } else { $DestinationPath -replace '[\r\n|]+', ' ' }
     $safeDetails = if ([string]::IsNullOrEmpty($Details)) { '' } else { $Details -replace '[\r\n|]+', ' ' }
 
-    $line = '{0} | {1} | {2} | {3} | {4} | {5} | {6}' -f `
-        $timestamp, $Action, $safeOrig, $safeDest, $OriginalSize, $CompressedSize, $safeDetails
+    $line = '{0} | {1} | {2} | {3} | {4} | {5} | {6} | {7}' -f `
+        $timestamp, $safeDateMod, $Action, $safeOrig, $safeDest, $OriginalSize, $CompressedSize, $safeDetails
 
     if ($null -ne $Writer) {
         $Writer.WriteLine($line)
@@ -859,7 +863,7 @@ try {
     $logWriter.WriteLine("ArchiveFolder        : $($config.ArchiveFolder)")
     $logWriter.WriteLine("SourceFolders        : $($config.SourceFolders -join '; ')")
     $logWriter.WriteLine('--------------------------------------------------------------------------------')
-    $logWriter.WriteLine('Timestamp | Action | OriginalPath | DestinationPath | OriginalSizeBytes | CompressedSizeBytes | Details')
+    $logWriter.WriteLine('Timestamp | DateModified | Action | OriginalPath | DestinationPath | OriginalSizeBytes | CompressedSizeBytes | Details')
 
     Write-Verbose "Logging initialized at '$logFilePath'."
 
@@ -924,13 +928,12 @@ try {
     $batchUsedEntryNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     $hasDeleteLimit = ($config.MaxFilesToDeletePerRun -gt 0)
-    $stage1LimitReached = $false
 
     try {
+        # Phase 1A: Scan all SourceFolders & collect matching candidates
+        $stage1Candidates = New-Object 'System.Collections.Generic.List[object]'
+
         foreach ($sourceRoot in $config.SourceFolders) {
-            if ($stage1LimitReached) {
-                break
-            }
             if (-not [System.IO.Directory]::Exists($sourceRoot)) {
                 $stats.Errors++
                 Write-AuditLogEntry -Writer $logWriter -Action 'ERROR' -OriginalPath $sourceRoot `
@@ -941,7 +944,7 @@ try {
             $dirStack = New-Object 'System.Collections.Generic.Stack[string]'
             $dirStack.Push($sourceRoot)
 
-            while ($dirStack.Count -gt 0 -and -not $stage1LimitReached) {
+            while ($dirStack.Count -gt 0) {
                 $currentDir = $dirStack.Pop()
 
                 # Skip protected folders if ArchiveFolder or LogsFolder is nested inside a SourceFolder
@@ -1028,28 +1031,53 @@ try {
                     }
 
                     $stats.FilesMatched++
+                    $stage1Candidates.Add([PSCustomObject]@{
+                        SourceRoot = $sourceRoot
+                        FilePath   = $filePath
+                        FileName   = $fileName
+                        FileInfo   = $fileInfo
+                        SortDate   = $fileDate
+                    })
+                }
+            }
+        }
 
-                    # Enforce MaxFilesToDeletePerRun before archiving/staging further source files
-                    if ($hasDeleteLimit) {
-                        $stage1Committed = if ($isWhatIf) {
-                            $stats.WhatIfArchiveCount
-                        }
-                        else {
-                            $stats.SourceFilesRemoved + $batchStagedFiles.Count
-                        }
+        # Phase 1B: Sort candidates oldest-first across all SourceFolders and process
+        $sortedStage1 = if ($stage1Candidates.Count -gt 0) {
+            @($stage1Candidates | Sort-Object -Property SortDate, FilePath)
+        }
+        else {
+            @()
+        }
 
-                        if ($stage1Committed -ge $config.MaxFilesToDeletePerRun) {
-                            $stage1LimitReached = $true
-                            $stats.DeletionLimitReached = $true
-                            Write-AuditLogEntry -Writer $logWriter -Action 'LIMIT_REACHED' `
-                                -OriginalPath $filePath -DestinationPath '-' `
-                                -OriginalSize $fileInfo.Length -CompressedSize 0 `
-                                -Details ("MaxFilesToDeletePerRun ({0}) reached during Stage 1; remaining source files deferred to next run." -f $config.MaxFilesToDeletePerRun)
-                            break
-                        }
-                    }
+        foreach ($cand in $sortedStage1) {
+            $sourceRoot  = $cand.SourceRoot
+            $filePath    = $cand.FilePath
+            $fileName    = $cand.FileName
+            $fileInfo    = $cand.FileInfo
+            $fileDateMod = $fileInfo.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')
 
-                    $relativePath = Get-RelativePathCompat -BasePath $sourceRoot -FullPath $filePath
+            # Enforce MaxFilesToDeletePerRun before archiving/staging further source files
+            if ($hasDeleteLimit) {
+                $stage1Committed = if ($isWhatIf) {
+                    $stats.WhatIfArchiveCount
+                }
+                else {
+                    $stats.SourceFilesRemoved + $batchStagedFiles.Count
+                }
+
+                if ($stage1Committed -ge $config.MaxFilesToDeletePerRun) {
+                    $stats.DeletionLimitReached = $true
+                    Write-AuditLogEntry -Writer $logWriter -Action 'LIMIT_REACHED' `
+                        -DateModified $fileDateMod `
+                        -OriginalPath $filePath -DestinationPath '-' `
+                        -OriginalSize $fileInfo.Length -CompressedSize 0 `
+                        -Details ("MaxFilesToDeletePerRun ({0}) reached during Stage 1; remaining source files deferred to next run." -f $config.MaxFilesToDeletePerRun)
+                    break
+                }
+            }
+
+            $relativePath = Get-RelativePathCompat -BasePath $sourceRoot -FullPath $filePath
 
                     # ----------------------------------------------------------
                     # Stage 1A: IndividualZip Mode
@@ -1080,6 +1108,7 @@ try {
                         if (-not $PSCmdlet.ShouldProcess($filePath, "Compress to '$finalZipPath' and remove source file")) {
                             $stats.WhatIfArchiveCount++
                             Write-AuditLogEntry -Writer $logWriter -Action 'WHATIF_ZIP_AND_REMOVE' `
+                                -DateModified $fileDateMod `
                                 -OriginalPath $filePath -DestinationPath $finalZipPath `
                                 -OriginalSize $fileInfo.Length -CompressedSize 0 `
                                 -Details 'Dry-run: would compress, verify, and delete source file'
@@ -1141,6 +1170,7 @@ try {
                             if (Test-IsFileLockException -Exception $_.Exception) {
                                 $stats.SkippedLocked++
                                 Write-AuditLogEntry -Writer $logWriter -Action 'SKIPPED_LOCKED' `
+                                    -DateModified $fileDateMod `
                                     -OriginalPath $filePath -DestinationPath $finalZipPath `
                                     -OriginalSize $originalSize -CompressedSize 0 `
                                     -Details ("Source file is locked or in use: {0}" -f $_.Exception.Message)
@@ -1148,6 +1178,7 @@ try {
                             else {
                                 $stats.Errors++
                                 Write-AuditLogEntry -Writer $logWriter -Action 'ERROR' `
+                                    -DateModified $fileDateMod `
                                     -OriginalPath $filePath -DestinationPath $finalZipPath `
                                     -OriginalSize $originalSize -CompressedSize 0 `
                                     -Details ("Compression or verification failed (source preserved): {0}" -f $_.Exception.Message)
@@ -1166,6 +1197,7 @@ try {
                                 $stats.TotalCompressedBytes += $compressedSize
 
                                 Write-AuditLogEntry -Writer $logWriter -Action 'ZIPPED_AND_REMOVED' `
+                                    -DateModified $fileDateMod `
                                     -OriginalPath $filePath -DestinationPath $finalZipPath `
                                     -OriginalSize $originalSize -CompressedSize $compressedSize `
                                     -Details 'Archive verified and source removed'
@@ -1179,6 +1211,7 @@ try {
                                 if (Test-IsFileLockException -Exception $_.Exception) {
                                     $stats.SkippedLocked++
                                     Write-AuditLogEntry -Writer $logWriter -Action 'SKIPPED_LOCKED' `
+                                        -DateModified $fileDateMod `
                                         -OriginalPath $filePath -DestinationPath $finalZipPath `
                                         -OriginalSize $originalSize -CompressedSize 0 `
                                         -Details ("Source became locked before deletion (rolled back archive): {0}" -f $_.Exception.Message)
@@ -1186,6 +1219,7 @@ try {
                                 else {
                                     $stats.Errors++
                                     Write-AuditLogEntry -Writer $logWriter -Action 'ERROR' `
+                                        -DateModified $fileDateMod `
                                         -OriginalPath $filePath -DestinationPath $finalZipPath `
                                         -OriginalSize $originalSize -CompressedSize 0 `
                                         -Details ("Failed to delete source after verification (rolled back archive): {0}" -f $_.Exception.Message)
@@ -1218,6 +1252,7 @@ try {
                         if (-not $PSCmdlet.ShouldProcess($filePath, "Add to batch archive '$batchFinalZipPath' and remove source file")) {
                             $stats.WhatIfArchiveCount++
                             Write-AuditLogEntry -Writer $logWriter -Action 'WHATIF_ZIP_AND_REMOVE' `
+                                -DateModified $fileDateMod `
                                 -OriginalPath $filePath -DestinationPath $batchFinalZipPath `
                                 -OriginalSize $fileInfo.Length -CompressedSize 0 `
                                 -Details ("Dry-run: would bundle as '{0}', verify, and delete source file" -f $entryName)
@@ -1244,12 +1279,14 @@ try {
                                 SourcePath   = $filePath
                                 EntryName    = $entryName
                                 OriginalSize = $stagedLength
+                                DateModified = $fileDateMod
                             })
                         }
                         catch {
                             if (Test-IsFileLockException -Exception $_.Exception) {
                                 $stats.SkippedLocked++
                                 Write-AuditLogEntry -Writer $logWriter -Action 'SKIPPED_LOCKED' `
+                                    -DateModified $fileDateMod `
                                     -OriginalPath $filePath -DestinationPath $batchFinalZipPath `
                                     -OriginalSize $fileInfo.Length -CompressedSize 0 `
                                     -Details ("Source file is locked or in use: {0}" -f $_.Exception.Message)
@@ -1257,14 +1294,13 @@ try {
                             else {
                                 $stats.Errors++
                                 Write-AuditLogEntry -Writer $logWriter -Action 'ERROR' `
+                                    -DateModified $fileDateMod `
                                     -OriginalPath $filePath -DestinationPath $batchFinalZipPath `
                                     -OriginalSize $fileInfo.Length -CompressedSize 0 `
                                     -Details ("Failed to add file to batch archive: {0}" -f $_.Exception.Message)
                             }
                         }
                     }
-                }
-            }
         }
 
         # ----------------------------------------------------------------------
@@ -1324,6 +1360,7 @@ try {
                             [System.IO.File]::Delete($staged.SourcePath)
                             $stats.SourceFilesRemoved++
                             Write-AuditLogEntry -Writer $logWriter -Action 'ZIPPED_AND_REMOVED' `
+                                -DateModified $staged.DateModified `
                                 -OriginalPath $staged.SourcePath `
                                 -DestinationPath $batchFinalZipPath `
                                 -OriginalSize $staged.OriginalSize `
@@ -1334,6 +1371,7 @@ try {
                             if (Test-IsFileLockException -Exception $_.Exception) {
                                 $stats.SkippedLocked++
                                 Write-AuditLogEntry -Writer $logWriter -Action 'SKIPPED_LOCKED' `
+                                    -DateModified $staged.DateModified `
                                     -OriginalPath $staged.SourcePath `
                                     -DestinationPath $batchFinalZipPath `
                                     -OriginalSize $staged.OriginalSize `
@@ -1343,6 +1381,7 @@ try {
                             else {
                                 $stats.Errors++
                                 Write-AuditLogEntry -Writer $logWriter -Action 'ERROR' `
+                                    -DateModified $staged.DateModified `
                                     -OriginalPath $staged.SourcePath `
                                     -DestinationPath $batchFinalZipPath `
                                     -OriginalSize $staged.OriginalSize `
@@ -1371,11 +1410,12 @@ try {
     Write-Verbose "=== Stage 2: Purging Expired Archives (Delete cutoff: $($deleteCutoff.ToString('yyyy-MM-dd HH:mm:ss'))) ==="
 
     if ([System.IO.Directory]::Exists($config.ArchiveFolder)) {
+        # Phase 2A: Collect expired .zip archives in ArchiveFolder
+        $stage2Candidates = New-Object 'System.Collections.Generic.List[object]'
         $archStack = New-Object 'System.Collections.Generic.Stack[string]'
         $archStack.Push($config.ArchiveFolder)
-        $stage2LimitReached = $false
 
-        while ($archStack.Count -gt 0 -and -not $stage2LimitReached) {
+        while ($archStack.Count -gt 0) {
             $currentArchDir = $archStack.Pop()
 
             # Do not touch LogsFolder if nested inside ArchiveFolder
@@ -1421,60 +1461,93 @@ try {
                         continue
                     }
 
-                    # Enforce MaxFilesToDeletePerRun across Stage 1 + Stage 2
-                    if ($hasDeleteLimit) {
-                        $totalDeletesCommitted = if ($isWhatIf) {
-                            $stats.WhatIfArchiveCount + $stats.WhatIfPurgeCount
-                        }
-                        else {
-                            $stats.SourceFilesRemoved + $stats.ArchivesPurged
-                        }
-
-                        if ($totalDeletesCommitted -ge $config.MaxFilesToDeletePerRun) {
-                            $stage2LimitReached = $true
-                            $stats.DeletionLimitReached = $true
-                            Write-AuditLogEntry -Writer $logWriter -Action 'LIMIT_REACHED' `
-                                -OriginalPath $zipPath -DestinationPath '-' `
-                                -OriginalSize $zipInfo.Length -CompressedSize $zipInfo.Length `
-                                -Details ("MaxFilesToDeletePerRun ({0}) reached during Stage 2; remaining expired archives deferred to next run." -f $config.MaxFilesToDeletePerRun)
-                            break
-                        }
-                    }
-
-                    $archiveSize = $zipInfo.Length
-                    if ($PSCmdlet.ShouldProcess($zipPath, "Permanently delete expired archive (LastWriteTime: $($zipInfo.LastWriteTime.ToString('yyyy-MM-dd')))")) {
-                        [System.IO.File]::Delete($zipPath)
-                        $stats.ArchivesPurged++
-                        $stats.PurgedArchiveBytes += $archiveSize
-
-                        Write-AuditLogEntry -Writer $logWriter -Action 'ARCHIVE_DELETED' `
-                            -OriginalPath $zipPath -DestinationPath '-' `
-                            -OriginalSize $archiveSize -CompressedSize $archiveSize `
-                            -Details ("Expired archive older than {0} days" -f $config.DaysBeforeDelete)
-                    }
-                    else {
-                        $stats.WhatIfPurgeCount++
-                        Write-AuditLogEntry -Writer $logWriter -Action 'WHATIF_ARCHIVE_DELETED' `
-                            -OriginalPath $zipPath -DestinationPath '-' `
-                            -OriginalSize $archiveSize -CompressedSize $archiveSize `
-                            -Details ("Dry-run: would delete expired archive older than {0} days" -f $config.DaysBeforeDelete)
-                    }
+                    $stage2Candidates.Add([PSCustomObject]@{
+                        ZipPath       = $zipPath
+                        Length        = $zipInfo.Length
+                        LastWriteTime = $zipInfo.LastWriteTime
+                    })
                 }
                 catch {
-                    if (Test-IsFileLockException -Exception $_.Exception) {
-                        $stats.SkippedLocked++
-                        Write-AuditLogEntry -Writer $logWriter -Action 'SKIPPED_LOCKED' `
-                            -OriginalPath $zipPath -DestinationPath '-' `
-                            -OriginalSize 0 -CompressedSize 0 `
-                            -Details ("Expired archive is locked or in use: {0}" -f $_.Exception.Message)
-                    }
-                    else {
-                        $stats.Errors++
-                        Write-AuditLogEntry -Writer $logWriter -Action 'ERROR' `
-                            -OriginalPath $zipPath -DestinationPath '-' `
-                            -OriginalSize 0 -CompressedSize 0 `
-                            -Details ("Failed to delete expired archive: {0}" -f $_.Exception.Message)
-                    }
+                    $stats.Errors++
+                    Write-AuditLogEntry -Writer $logWriter -Action 'ERROR' `
+                        -OriginalPath $zipPath -DestinationPath '-' `
+                        -OriginalSize 0 -CompressedSize 0 `
+                        -Details ("Failed to inspect expired archive metadata: {0}" -f $_.Exception.Message)
+                }
+            }
+        }
+
+        # Phase 2B: Sort expired archives oldest-first and purge
+        $sortedStage2 = if ($stage2Candidates.Count -gt 0) {
+            @($stage2Candidates | Sort-Object -Property LastWriteTime, ZipPath)
+        }
+        else {
+            @()
+        }
+
+        foreach ($zipCand in $sortedStage2) {
+            $zipPath        = $zipCand.ZipPath
+            $archiveSize    = $zipCand.Length
+            $zipLastWrite   = $zipCand.LastWriteTime
+            $zipDateMod     = $zipLastWrite.ToString('yyyy-MM-dd HH:mm:ss')
+
+            # Enforce MaxFilesToDeletePerRun across Stage 1 + Stage 2
+            if ($hasDeleteLimit) {
+                $totalDeletesCommitted = if ($isWhatIf) {
+                    $stats.WhatIfArchiveCount + $stats.WhatIfPurgeCount
+                }
+                else {
+                    $stats.SourceFilesRemoved + $stats.ArchivesPurged
+                }
+
+                if ($totalDeletesCommitted -ge $config.MaxFilesToDeletePerRun) {
+                    $stats.DeletionLimitReached = $true
+                    Write-AuditLogEntry -Writer $logWriter -Action 'LIMIT_REACHED' `
+                        -DateModified $zipDateMod `
+                        -OriginalPath $zipPath -DestinationPath '-' `
+                        -OriginalSize $archiveSize -CompressedSize $archiveSize `
+                        -Details ("MaxFilesToDeletePerRun ({0}) reached during Stage 2; remaining expired archives deferred to next run." -f $config.MaxFilesToDeletePerRun)
+                    break
+                }
+            }
+
+            try {
+                if ($PSCmdlet.ShouldProcess($zipPath, "Permanently delete expired archive (LastWriteTime: $($zipLastWrite.ToString('yyyy-MM-dd')))")) {
+                    [System.IO.File]::Delete($zipPath)
+                    $stats.ArchivesPurged++
+                    $stats.PurgedArchiveBytes += $archiveSize
+
+                    Write-AuditLogEntry -Writer $logWriter -Action 'ARCHIVE_DELETED' `
+                        -DateModified $zipDateMod `
+                        -OriginalPath $zipPath -DestinationPath '-' `
+                        -OriginalSize $archiveSize -CompressedSize $archiveSize `
+                        -Details ("Expired archive older than {0} days" -f $config.DaysBeforeDelete)
+                }
+                else {
+                    $stats.WhatIfPurgeCount++
+                    Write-AuditLogEntry -Writer $logWriter -Action 'WHATIF_ARCHIVE_DELETED' `
+                        -DateModified $zipDateMod `
+                        -OriginalPath $zipPath -DestinationPath '-' `
+                        -OriginalSize $archiveSize -CompressedSize $archiveSize `
+                        -Details ("Dry-run: would delete expired archive older than {0} days" -f $config.DaysBeforeDelete)
+                }
+            }
+            catch {
+                if (Test-IsFileLockException -Exception $_.Exception) {
+                    $stats.SkippedLocked++
+                    Write-AuditLogEntry -Writer $logWriter -Action 'SKIPPED_LOCKED' `
+                        -DateModified $zipDateMod `
+                        -OriginalPath $zipPath -DestinationPath '-' `
+                        -OriginalSize 0 -CompressedSize 0 `
+                        -Details ("Expired archive is locked or in use: {0}" -f $_.Exception.Message)
+                }
+                else {
+                    $stats.Errors++
+                    Write-AuditLogEntry -Writer $logWriter -Action 'ERROR' `
+                        -DateModified $zipDateMod `
+                        -OriginalPath $zipPath -DestinationPath '-' `
+                        -OriginalSize 0 -CompressedSize 0 `
+                        -Details ("Failed to delete expired archive: {0}" -f $_.Exception.Message)
                 }
             }
         }
@@ -1522,16 +1595,19 @@ try {
                 $oldLogInfo = New-Object System.IO.FileInfo($oldLogPath)
                 if ($oldLogInfo.Exists -and $oldLogInfo.LastWriteTime -lt $logCutoff) {
                     $logSize = $oldLogInfo.Length
+                    $oldLogDateMod = $oldLogInfo.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')
                     if ($PSCmdlet.ShouldProcess($oldLogPath, "Delete expired log file (older than $($config.LogRetentionDays) days)")) {
                         [System.IO.File]::Delete($oldLogPath)
                         $stats.LogsPurged++
                         Write-AuditLogEntry -Writer $logWriter -Action 'LOG_DELETED' `
+                            -DateModified $oldLogDateMod `
                             -OriginalPath $oldLogPath -DestinationPath '-' `
                             -OriginalSize $logSize -CompressedSize 0 `
                             -Details ("Expired log older than {0} days" -f $config.LogRetentionDays)
                     }
                     else {
                         Write-AuditLogEntry -Writer $logWriter -Action 'WHATIF_LOG_DELETED' `
+                            -DateModified $oldLogDateMod `
                             -OriginalPath $oldLogPath -DestinationPath '-' `
                             -OriginalSize $logSize -CompressedSize 0 `
                             -Details ("Dry-run: would delete expired log older than {0} days" -f $config.LogRetentionDays)
@@ -1596,8 +1672,7 @@ finally {
             "WhatIf (Dry-Run)            : $([bool]$WhatIfPreference)"
             "Total Files Scanned         : $($stats.FilesScanned)"
             "Total Files Matched         : $($stats.FilesMatched)"
-            "Total Files Zipped          : $($stats.FilesZipped)"
-            "Total Source Files Removed  : $($stats.SourceFilesRemoved)"
+            "Total Files Zipped          : $($stats.FilesZipped)"            
             "Total Archives Created      : $($stats.ArchivesCreated)"
             "Total Archives Purged       : $($stats.ArchivesPurged)"
             "Total Files Deleted (S1+S2) : $($stats.SourceFilesRemoved + $stats.ArchivesPurged)"

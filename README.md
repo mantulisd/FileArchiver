@@ -33,7 +33,7 @@ FileArchiver/
 | **Works when PowerShell is blocked?** | No | **Yes (Zero PowerShell)** |
 | **Configuration Format** | `powershell/config.json` (JSON) | `bat/config.ini` (`KEY=VALUE`) |
 | **ZIP Compression** | `[System.IO.Compression.ZipFile]` (`IndividualZip` / `BatchZip`) | Optional (`ENABLE_ZIP=true\|false`); uses native Windows 11 `tar.exe --format zip` (`IndividualZip` / `BatchZip`) or raw move |
-| **Date Criteria** | `CreationTime` or `LastWriteTime` | `LastWriteTime` (`robocopy /MINAGE`) |
+| **Date Criteria** | `CreationTime` or `LastWriteTime` (sorted oldest-first) | `LastWriteTime` (`robocopy /MINAGE`, sorted oldest-first) |
 | **Name Filtering** | `Wildcard` or full .NET `Regex` | `Wildcard` (`robocopy`) or `Regex` (`findstr /R /I`) |
 | **Verification Gate** | Entry count, size & full CRC32 stream verification | Full `tar.exe -xOf` CRC/decompression check (or exact byte size for raw moves) |
 | **Per-Run Deletion Cap** | `MaxFilesToDeletePerRun` | `MAX_FILES_TO_DELETE_PER_RUN` |

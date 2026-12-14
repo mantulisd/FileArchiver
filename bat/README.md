@@ -6,7 +6,8 @@ A **zero-PowerShell**, production-ready Windows 11 Batch (`.bat`) implementation
 
 ## Key Capabilities
 
-- **Zero PowerShell / Zero Third-Party Tools:** Uses only native `cmd.exe` and built-in Windows 11 System32 utilities (`tar.exe`, `robocopy.exe`, `findstr.exe`, `reg.exe`, `schtasks.exe`).
+- **Zero PowerShell / Zero Third-Party Tools:** Uses only native `cmd.exe` and built-in Windows 11 System32 utilities (`tar.exe`, `robocopy.exe`, `findstr.exe`, `sort.exe`, `reg.exe`, `schtasks.exe`).
+- **Oldest-First Processing Order:** Both Stage 1 (archiving/compression) and Stage 2 (expired archive deletion) sort matching files chronologically by `LastWriteTime` (oldest first across all configured `SOURCE_FOLDERS`).
 - **Optional Native ZIP Compression (`ENABLE_ZIP`):**
   - `ENABLE_ZIP=true`: Uses native Windows 11 `tar.exe --format zip` (`bsdtar` / `libarchive`) in either `IndividualZip` (one `.zip` per file) or `BatchZip` (one timestamped `Archive_YYYY-MM-DD_HHmmss.zip` per run).
   - `ENABLE_ZIP=false`: Moves raw files directly into `ARCHIVE_FOLDER` (copy -> exact byte-size verification -> remove source).
@@ -100,7 +101,7 @@ schtasks /Delete /TN "FileArchiver-BatchWorkflow" /F
 
 ## Log Actions & Exit Codes
 
-Logs are written to `<LOGS_FOLDER>\FileArchiver_YYYY-MM-DD_HHmmss.log` with pipe-delimited file rows (`ZIPPED_AND_REMOVED`, `MOVED_TO_ARCHIVE`, `ARCHIVE_DELETED`, `SKIPPED_LOCKED`, `LIMIT_REACHED`, `EMPTY_DIR_REMOVED`, `LOG_DELETED`, `ERROR`, `WHATIF_*`) followed by a `=== RUN SUMMARY ===` block.
+Logs are written to `<LOGS_FOLDER>\FileArchiver_YYYY-MM-DD_HHmmss.log` with pipe-delimited rows (`Timestamp | DateModified | Action | OriginalPath | DestinationPath | OriginalSizeBytes | ArchiveSizeBytes | Details`) for actions (`ZIPPED_AND_REMOVED`, `MOVED_TO_ARCHIVE`, `ARCHIVE_DELETED`, `SKIPPED_LOCKED`, `LIMIT_REACHED`, `EMPTY_DIR_REMOVED`, `LOG_DELETED`, `ERROR`, `WHATIF_*`) followed by a `=== RUN SUMMARY ===` block.
 
 | Exit Code | Meaning |
 | :---: | :--- |
